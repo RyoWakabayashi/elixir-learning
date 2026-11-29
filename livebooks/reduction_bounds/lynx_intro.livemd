@@ -1,0 +1,679 @@
+# Lynxを体験する — 予想して、動かして、性質を確かめる
+
+```elixir
+unless System.find_executable("lake") do
+  raise "Lean / Lakeが必要です。本文の「実行環境」の手順で起動してください。"
+end
+
+System.put_env("ELAN_TOOLCHAIN", "leanprover/lean4:v4.35.0")
+
+# 次の計算量比較ノートと同じ依存関係にし、取得・ビルド済みの環境を共有します。
+Mix.install([
+  {:reduction_bounds,
+   github: "zacky1972/reduction_bounds", ref: "43d73785df803e544b078a5d82f1e0b6b253a4d7", depth: 1},
+  {:lynx,
+   github: "josevalim/lynx",
+   ref: "d74890ac7a446d57b762d0e4fcd3c848146b2ff6",
+   depth: 1,
+   override: true},
+  {:kino, "~> 0.19.1"},
+  {:kino_vega_lite, "~> 0.1.13"}
+])
+```
+
+## はじめに
+
+**Lynxは、Elixir / Erlangの関数と「その関数に成り立ってほしい性質」をLeanへ翻訳する道具です。Leanは、その性質について書いた証明を検査します。** このノートでは、短い関数を少しずつ変え、何が成功し、何が通らなくなるかを体験します。
+
+Leanの文法を最初から覚える必要はありません。まず、各章の問いに答えを予想してからセルを実行してください。最後の実験室では、入力と例を選び直して試せます。
+
+| 試すこと | 注目する点 |
+| --- | --- |
+| 1を足してから1を引く | 数件の実行結果と、すべての整数についての主張の違い |
+| 引く数を2に変える | 実装を変えると、同じ性質・証明が通るか |
+| 入力の条件を外す | 「何について保証するのか」を決める意味 |
+| 「整数が返る」だけを確認する | 証明が通っても、望む動作を十分に確認できているか |
+
+これは[解法の計算量比較](complexity_comparison.livemd)の前に読むノートです。ここでは戻り値の性質を扱い、次のノートで処理量の上限へ進みます。
+
+### Leanは、何をするためのもの？
+
+**Leanは、数学の主張とその証明をコードで書き、論理的につながっているかをコンピュータで確かめるための言語・道具です。** このノートでは、「整数なら、1を足してから1を引くと元に戻る」という主張を扱います。
+
+テストなら`x = 5`を入れ、結果が5になるかを確認します。証明では`x`を特定の数に決めず、`(x + 1) - 1 = x`という関係が、どの整数でも成り立つ理由を書きます。Leanは、その理由が主張を導く証明になっているかを検査します。
+
+| 名前 | このノートで担当すること |
+| --- | --- |
+| Elixir | 調べたい関数と、入力条件・期待する性質を書く |
+| Lynx | その関数・条件・性質をLeanで扱える形へ翻訳し、証明の検査につなぐ |
+| Lean | 書かれた証明から、その性質が導けるかを検査する |
+| Lake（コマンド名は`lake`） | Lean側の依存ライブラリを管理し、ビルドや検査用プログラムの起動を取りまとめる。Elixirの`mix`に近い役割 |
+| Elan（`elan`） | 使用するLeanのバージョンをインストール・選択する |
+
+Leanは汎用のプログラミング言語でもありますが、ここで使う目的は**性質の証明を検査すること**です。Lynxを通して検査する対象は、Elixirの関数から翻訳されたモデルです。次のノートでは、戻り値の代わりに「処理量がこの式を超えない」という性質を扱います。
+
+### LeanとLynxは、実用で何の役に立つ？
+
+**重要な処理について「どの入力で、何を保証するのか」を明確にし、その保証の根拠を機械で確認するために使います。** このノートの「1を足して1を引く」は仕組みを学ぶ例です。より複雑な処理では、次のような使い道があります。
+
+たとえば、次の計算量比較ノートで扱うAoCの解法には、「値の出現回数を調べるため、リストを何度も走査する実装」と「最初に頻度表を作って参照する実装」があります。高速な実装へ変更するときには、重複する値などの扱いを間違えず、答えが保たれているかを確認したくなります。
+
+そこで証明したい性質の一例は、次のようなものです。これは実用的な目標の例であり、この教材ですでに証明した性質ではありません。
+
+```text
+入力が定めた条件を満たすなら、
+単純な実装の答え ＝ 高速な実装の答え
+```
+
+テストでは、選んだ入力で答えの一致を確認します。この性質を証明できれば、**定めた条件を満たすすべての入力について、二つの答えが一致する根拠**を得られます。LynxはElixirの関数と性質をLeanで扱える形へ翻訳し、Leanはその性質の証明を検査します。
+
+| 証明したい性質の例 | 実用上の効果 |
+| --- | --- |
+| 保存して読み戻すと元のデータになる | 変換処理で情報が欠けないことを確認する |
+| 高速化前後で答えが一致する | 結果を保ちながら実装を改善する根拠になる |
+| 処理量が入力サイズに対する上限式以内に収まる | 入力が増えたときの処理量を見積もる根拠になる |
+
+証明の検査をCIに組み込めば、コード変更によって以前の証明が通らなくなったときにも気付けます。証明が通らない原因には、実装の誤りも、証明手順の修正が必要な場合もあります。また、保証したい性質そのものは、人が適切に選ぶ必要があります。6章では、性質が弱すぎると、望んでいない実装でも証明が通ることを試します。
+
+実際の利用例として、AWSは認可言語CedarのモデルをLeanで作り、「禁止条件を満たす要求は、許可条件も満たしていても拒否する」といった性質を証明しています。本番のRust実装については、そのモデルとの比較テストも行っています。[AWSによる解説](https://aws.amazon.com/blogs/opensource/lean-into-verified-software-development/)
+
+**この教材が証明している範囲**にも注意してください。この入門では整数の往復などの性質を扱います。次の計算量比較ノートでLeanが確認するのは、一部の関数についてのモデル上の処理量の上限などです。AoCの二つの解法全体が常に同じ答えになることや、AtCoderの解法全体の計算量は、まだ証明していません。モデル上の処理量の上限から、そのまま実行時間の上限が保証されるわけでもありません。
+
+競技プログラミングでは、通常のテスト・計算量の分析・実測で十分な場面も多くあります。証明を書く手間に見合う価値が大きくなるのは、重要な性質を、入力例での確認に加えて、変更後も根拠付きで維持したい場面です。Lynxは実験的な段階であり、この教材も対応するコードの範囲で学習・検証するためのものです。[使用中のLynxの説明](https://github.com/josevalim/lynx/blob/d74890ac7a446d57b762d0e4fcd3c848146b2ff6/README.md)
+
+**実行環境**：リポジトリのルートから、既存の専用環境を起動できます。
+
+```shell
+docker compose -f docker-compose.reduction_bounds.yml up --build
+```
+
+表示されるURLから`reduction_bounds/lynx_intro.livemd`を開きます。画面は8080番、表などの表示は8081番を使います。初回の依存ライブラリの準備には時間がかかります。ホストで直接実行する場合は、Elixir 1.20系と対応するOTP、Lean 4.35.0を用意し、`lake`をPATHに含めてください。
+
+## 1. まず、いつものElixirとして動かす
+
+ここでの`encode`と`decode`は「変換」と「元に戻す処理」のごく小さな例です。
+
+**予想：5を渡すと、`5 → ? → ?`となるでしょうか。負の数でも元に戻るでしょうか。**
+
+```elixir
+defmodule LynxFirstSteps do
+  def encode(x), do: x + 1
+  def decode(x), do: x - 1
+end
+
+sample_rows =
+  for x <- [-3, 0, 5, 100] do
+    encoded = LynxFirstSteps.encode(x)
+    decoded = LynxFirstSteps.decode(encoded)
+    "| #{x} | #{encoded} | #{decoded} | #{decoded === x} |"
+  end
+
+Kino.Markdown.new("""
+| 入力x | 1を足す | 1を引く | 元に戻った？ |
+| --- | --- | --- | --- |
+#{Enum.join(sample_rows, "\n")}
+""")
+```
+
+この実行で確かめたのは、表にある4個の入力です。ここから一歩進めて、**「どの整数を入れても元に戻る」**という性質を確かめたいとします。その主張をLynxの`law`で書きます。
+
+## 2. 「成り立ってほしい性質」を書く
+
+次のセルでは、同じ関数に`law roundtrip(x)`を添えます。最初は、次の3行に注目してください。
+
+| 書き方 | 日本語で読むと |
+| --- | --- |
+| `requires: is_integer(x)` | 対象にするのは、xが整数の場合 |
+| `expects: decode(encode(x)) === x` | そのとき、変換して戻すと、元のxと同じになるはず |
+| `proof: ~LEAN"…"` | なぜその性質が成り立つのかを、Leanの文法で書く場所 |
+
+`requires`は**使ってよい前提**、`expects`は**証明したい結論**です。前提と結論を書いただけでは、両者がつながる理由はまだありません。その間を埋めるのが`proof`です。
+
+### まず、日本語で証明してみる
+
+紙に書くなら、この例の説明は次のようになります。
+
+1. `x`を、任意の整数とする。
+2. `encode(x)`は`x + 1`。さらに`decode`すると、`(x + 1) - 1`になる。
+3. 整数の足し算と引き算では、1を足して1を引くと打ち消し合う。したがって結果は`x`になる。
+
+`proof`には、この説明に相当する内容を、Leanが読める形で書きます。自由な日本語や、いくつかの入力例を書く場所ではありません。次のセルでは、**型ごとに場合分けし、関数の定義を開いて式を整理する**という証明を使います。記号の読み方はセルの直後で説明します。
+
+```elixir
+correct_source = ~S'''
+defmodule LynxIntroGood do
+  @compile :debug_info
+  use Lynx.Laws
+
+  def encode(x), do: x + 1
+  def decode(x), do: x - 1
+
+  law roundtrip(x),
+    requires: is_integer(x),
+    expects: decode(encode(x)) === x,
+    proof: ~LEAN"""
+    cases x <;>
+      simp_all [«roundtrip:requires/1», «roundtrip:ensures/1»,
+        «encode/1», «decode/1», Erlang.erlang.«is_integer/1»,
+        Erlang.erlang.«+/2», Erlang.erlang.«-/2», Erlang.erlang.«=:=/2»]
+    """
+end
+'''
+
+[{LynxIntroGood, good_beam}] = Code.compile_string(correct_source)
+
+# lawは、通常のElixirの関数として、個別の入力で試すこともできます。
+Kino.Markdown.new("`LynxIntroGood.roundtrip(5)` の結果：`#{LynxIntroGood.roundtrip(5)}`")
+```
+
+`roundtrip(5)`が`true`でも、まだ1個の入力を試した段階です。次に、Lynxで翻訳し、Leanで証明を検査します。
+
+### `expects`と`roundtrip:ensures`は、どうつながる？
+
+**`roundtrip:ensures`は、`expects`に書いた式を計算するために、Lynxが自動で作る補助関数の名前です。** 名前を自分で宣言したり、別の場所で関連付けたりする必要はありません。
+
+2章のコードでは、Lynxの`law`マクロに次の情報を渡しています。
+
+| 渡すもの | この例の内容 |
+| --- | --- |
+| lawの名前と引数 | `roundtrip(x)` |
+| 入力条件の式 | `is_integer(x)` |
+| 期待する性質の式 | `decode(encode(x)) === x` |
+
+`law`マクロは、lawの名前に`:ensures`を付けた補助関数を作り、**その本体に`expects`の式を入れます**。対応を模式的に書くと、次のようになります。これは名前の対応を読むための図であり、実行用のElixirコードではありません。
+
+```text
+law roundtrip(x)
+  expects: decode(encode(x)) === x
+      ↓ lawマクロが、期待する性質を計算する補助関数を作る
+  関数名：roundtrip:ensures
+  引数  ：x
+  本体  ：decode(encode(x)) === x
+      ↓ LynxがLeanへ翻訳する際、引数の数も名前に含める
+  Leanでの名前：«roundtrip:ensures/1»
+```
+
+`roundtrip`は元のlawの名前、`:ensures`は期待する性質の補助関数に付ける接尾辞、`/1`は引数が1個という意味です。`«…»`は、その名前をLeanで書くための囲みです。同じ規則で、`requires: is_integer(x)`からは`«roundtrip:requires/1»`が作られます。[使用中の`law`マクロの実装](https://github.com/josevalim/lynx/blob/d74890ac7a446d57b762d0e4fcd3c848146b2ff6/lib/lynx/laws.ex#L249-L289)
+
+そのため、証明中の`simp_all [«roundtrip:ensures/1», ...]`は、「この補助関数の定義を開き、元の`decode(encode(x)) === x`に相当する計算を見えるようにして整理する」という指示です。**`expects`が証明したい式を書く場所で、`roundtrip:ensures`がその式を入れた補助関数の名前**、と対応させてください。
+
+### Leanの証明は、どういう形で書く？
+
+Elixirとの連携をいったん外し、整数の式だけをLeanで書くと、次のようになります。これは**文法を読むためのLeanコード**です。LivebookのElixirセルへ貼り付けるものではありません。
+
+```lean
+import Std
+
+theorem roundtrip_int (x : Int) : (x + 1) - 1 = x := by
+  simp
+```
+
+| 部分 | 意味 |
+| --- | --- |
+| `import Std` | Leanの標準ライブラリを読み込む |
+| `theorem roundtrip_int` | この主張に`roundtrip_int`という名前を付ける |
+| `(x : Int)` | xを整数として扱う。特定の値には決めない |
+| `: (x + 1) - 1 = x` | 証明したい結論 |
+| `:= by` | ここから、その結論を証明する手順を書く |
+| `simp` | 既知の等式などを使って式を整理する。この例では、足して引く部分が打ち消し合う |
+
+`by`の後に書く`simp`などの命令を**タクティク（証明を組み立てる操作）**と呼びます。タクティクから機械が読める証明が組み立てられ、Leanの中心部分である**カーネル**がその証明を検査します。「整理してよいはず」と指示するだけでは足りず、結論まで証明がつながる必要があります。[Lean公式の説明](https://lean-lang.org/faq/#are-proof-objects-a-bottleneck)
+
+### ノート内の`proof`を、一つずつ読む
+
+先ほどのElixirコードに戻ると、証明は次の部分です。
+
+```lean
+cases x <;>
+  simp_all [«roundtrip:requires/1», «roundtrip:ensures/1»,
+    «encode/1», «decode/1», Erlang.erlang.«is_integer/1»,
+    Erlang.erlang.«+/2», Erlang.erlang.«-/2», Erlang.erlang.«=:=/2»]
+```
+
+単純な整数の例より長いのは、LynxがElixirの整数・アトムなどをまとめて扱い、関数の正常終了と例外も表現しているためです。
+
+| 書き方 | この証明で行うこと |
+| --- | --- |
+| `proof: ~LEAN""" … """` | Elixir側で、Leanに渡す証明のテキストを書く。中身はLeanの文法 |
+| `cases x` | xを「整数の場合」「アトムの場合」など、値の種類ごとに場合分けする |
+| `<;>` | 場合分けで生まれた**すべての枝**に、次の操作を適用する |
+| `simp_all [...]` | 前提と結論を、既知の等式と`[...]`に指定した定義などを使って、繰り返し整理する |
+| `«roundtrip:requires/1»` | 入力条件の定義。`is_integer(x)`に相当する |
+| `«roundtrip:ensures/1»` | 期待する性質の定義。`decode(encode(x)) === x`に相当する |
+| `«encode/1»`、`«decode/1»` | 関数の定義を開いて、1を足す・1を引く計算を見えるようにする |
+| `Erlang.erlang.«…»` | 整数判定、加算、減算、厳密な等価判定の、翻訳先での定義を開く |
+
+`«…»`は、`encode/1`のように記号を含む名前をLeanで書くための囲みです。`/1`は元のElixir関数の引数が1個であることを表します。`[...]`に並んでいるのは、順に実行するテスト項目ではなく、式の整理に使う定義などの名前です。
+
+この操作で、場合分けした枝は次のように片付きます。
+
+| 枝 | 使える前提と、証明の進み方 |
+| --- | --- |
+| xが整数nの場合 | 関数の定義を開くと、整数の等式`(n + 1) - 1 = n`に帰着する。既知の等式で整理できる |
+| xが整数以外の場合 | 「xは整数である」という前提と両立しない。今回保証する入力には含まれないので、この枝を除外できる |
+
+つまり、この`proof`は**「整数の場合は計算が打ち消し合い、それ以外は入力条件の対象外」と示す手順**です。`simp_all`がどんな性質でも自動証明するわけではありません。次の章以降で実装や条件を変えると、同じ手順で片付かない枝が現れます。[タクティクの公式リファレンス](https://lean-lang.org/doc/reference/latest/Tactic-Proofs/Tactic-Reference/)
+
+### 自分で証明を書くときの考え方
+
+1. まず`requires`と`expects`を決め、「何を仮定し、何を示すのか」を日本語で説明する。
+2. 関数の定義を開く、場合分けする、といった説明をLeanのタクティクで表す。この例では`cases`と`simp_all`を使う。
+3. 検査して、残った**目標（まだ証明できていないこと）**を読む。Leanの表示では`⊢`の右側がその目標になる。
+
+たとえば引く数を2に変えると、`⊢ n + 1 - 2 = n`に相当する目標が残ります。この等式は整数では成り立たないため、実装か性質を見直す必要があります。一方、性質が正しくても、適切な証明手順を書けていないために目標が残ることもあります。
+
+このノートの証明は例に合わせて用意しています。実際の開発でも、証明は人が書いたり、道具で生成したりして用意し、Leanが検査します。Lynxに`expects`だけを渡せば、いつでも証明を作ってくれるという仕組みではありません。
+
+## 3. Lynxで翻訳し、Leanで検査する
+
+流れは **Elixirの関数とlaw → LynxによるLeanへの翻訳 → Leanによる証明の検査** です。Lynxが証明を自動で発明しているわけではなく、ここでは2章で書いた証明を使います。
+
+次のセルは、以降で繰り返し使う表示と検査の準備です。中心になる呼出しは`Lynx.Laws.verify([beam])`です。Livebook内で作ったモジュールなので、コンパイル時に得たBEAMバイナリを渡します。
+
+```elixir
+defmodule LynxIntroNotebook do
+  def verify(beam, module, title, expected, debug_root) do
+    IO.puts("#{title}：Lynxで翻訳し、Leanで検査しています…")
+    debug_dir = Path.join(debug_root, inspect(module))
+
+    {elapsed, reports} =
+      :timer.tc(fn ->
+        Mix.in_install_project(fn ->
+          Lynx.Laws.verify([beam], cache: false, debug_dir: debug_dir, debug: :lean)
+        end)
+      end)
+
+    law_module = "#{Atom.to_string(module)}.laws"
+    law_report = Enum.find(reports, &(&1.module == law_module))
+
+    unless law_report &&
+             Enum.all?(Enum.reject(reports, &(&1.module == law_module)), &(&1.status == :ok)) do
+      raise "証明の成否を比較できません。翻訳・依存先の結果を確認してください：#{inspect(reports)}"
+    end
+
+    errors = for report <- reports, d <- report.diagnostics, d.severity == :error, do: d.message
+    accepted = Enum.all?(reports, &(&1.status == :ok))
+
+    unless accepted == expected and
+             (accepted or
+                (law_report.status == :error and
+                   Enum.any?(errors, &String.contains?(&1, "unsolved goals")))) do
+      raise "想定した検査結果と異なります：#{inspect(reports, limit: 20)}"
+    end
+
+    %{
+      module: module,
+      title: title,
+      accepted: accepted,
+      reports: reports,
+      errors: errors,
+      debug_dir: debug_dir,
+      milliseconds: div(elapsed, 1_000)
+    }
+  end
+
+  def safe(fun) do
+    try do
+      inspect(fun.())
+    rescue
+      e -> "#{inspect(e.__struct__)}：#{Exception.message(e)}"
+    end
+  end
+
+  def observe(module, x) do
+    %{
+      input: inspect(x),
+      encoded: safe(fn -> apply(module, :encode, [x]) end),
+      decoded: safe(fn -> apply(module, :decode, [apply(module, :encode, [x])]) end),
+      law: safe(fn -> apply(module, :roundtrip, [x]) end)
+    }
+  end
+
+  def show(result, observations) do
+    status = if result.accepted, do: "成功：証明が受理されました", else: "証明は受理されませんでした（この例では想定どおり）"
+
+    rows =
+      Enum.map_join(observations, "\n", fn row ->
+        "| `#{row.input}` | `#{row.encoded}` | `#{row.decoded}` | `#{row.law}` |"
+      end)
+
+    Kino.Markdown.new("""
+    ### #{result.title}
+
+    **#{status}**（検査全体：#{result.milliseconds}ms）
+
+    以下は、Elixirとして実際に動かした結果です。
+
+    | 入力x | encode(x) | decode(encode(x)) | lawをこの入力で実行 |
+    | --- | --- | --- | --- |
+    #{rows}
+    """)
+  end
+
+  def diagnostic(result) do
+    text = if result.errors == [], do: "Leanのエラーはありません。", else: Enum.join(result.errors, "\n\n")
+    Kino.Markdown.new("````text\n#{text}\n````")
+  end
+end
+
+lean_debug_root = Path.join(System.tmp_dir!(), "lynx_intro_#{System.unique_integer([:positive])}")
+```
+
+**予想：1章で試していない整数も含めて、「元に戻る」という証明は通るでしょうか。**
+
+```elixir
+good_result =
+  LynxIntroNotebook.verify(good_beam, LynxIntroGood, "整数なら元に戻る", true, lean_debug_root)
+
+LynxIntroNotebook.show(
+  good_result,
+  Enum.map([-3, 0, 5], &LynxIntroNotebook.observe(LynxIntroGood, &1))
+)
+```
+
+「成功」は、翻訳されたプログラムについて、**整数であるという条件を満たすすべての入力で性質が成り立つ証明をLeanが受理した**ことを示します。たくさんの整数を順番に試し切った、という意味ではありません。この例では、整数の式`(x + 1) - 1 = x`を整理して証明します。
+
+### 翻訳されたものを、実際に見てみる
+
+次のセルはLynxが生成したLeanのファイルを表示します。手書きの翻訳例への置換はしていません。3つのタブで同じ関数・条件・主張を探してください。
+
+```elixir
+generated_functions = File.read!(Path.join(good_result.debug_dir, "Elixir/LynxIntroGood.lean"))
+generated_theorem = File.read!(Path.join(good_result.debug_dir, "Elixir/LynxIntroGood/laws.lean"))
+
+Kino.Layout.tabs([
+  {"元のElixir", Kino.Markdown.new("````elixir\n#{correct_source}\n````")},
+  {"生成されたLean：関数と条件", Kino.Markdown.new("````lean\n#{generated_functions}\n````")},
+  {"生成されたLean：検査する主張", Kino.Markdown.new("````lean\n#{generated_theorem}\n````")}
+])
+```
+
+| Leanの中に見えるもの | 読み方 |
+| --- | --- |
+| `«encode/1»`、`«decode/1»` | 元のElixirの関数名と引数の数 |
+| `Lynx.Term` | 整数・アトムなど、Elixir / Erlangの値を表す型 |
+| `Except`、`.ok`、`.error` | 正常に値が返る場合と、例外になる場合を表す仕組み |
+| `requires`、`ensures` | 元の入力条件と、`expects`から作られた確認内容 |
+| `theorem` | 証明を検査する主張 |
+
+全行を読めなくても、「元の関数・条件・期待した結果が、翻訳後にも現れている」と分かれば十分です。
+
+「生成されたLean：検査する主張」のタブでは、Lynxが`theorem`に**変数x・入力条件の仮定・証明したい結論**を用意し、`:= by`の後へ2章の`proof`の内容を入れています。そのため、Elixir側の`proof`には`theorem`から書き始める必要がありません。
+
+また、`Except.ok Lynx.Term.true`は「例外にならず、判定がtrueを返す」という意味です。入力条件がその形で成立することを前提に、期待する性質もその形で成立すると証明します。
+
+### Lakeは何者？ なぜ`lake`が必要？
+
+**LakeはLeanの標準ビルドツールです。** Elixirで`mix`がライブラリやコンパイルを取りまとめるように、LakeはLeanの依存ライブラリの取得・ビルドや、プログラムの起動を取りまとめます。証明そのものの最終検査はLeanのカーネルが担当します。[Lake公式マニュアル](https://lean-lang.org/doc/reference/latest/Build-Tools-and-Distribution/Lake/)
+
+このノートでの呼び出しの流れは、次のとおりです。
+
+```text
+LivebookのElixirセル
+  → Lynx.Laws.verify：翻訳と検査を依頼
+    → lake：Lean側の実行環境で、Lynxの検査用プログラムを起動
+      → Lean：翻訳された定義・主張・証明を読み、証明を検査
+  ← 検査結果が戻り、Livebookに成功やエラーを表示
+```
+
+このノートで固定しているLynxは、内部で`lake --quiet exe Lynx/Lynx.Runner`を呼び、検査用プログラムとやり取りします。`exe`は指定したプログラムを起動する指示です。通常はセルを実行すればよく、自分でこのコマンドを打つ必要はありません。[使用中のLynxの実装](https://github.com/josevalim/lynx/blob/d74890ac7a446d57b762d0e4fcd3c848146b2ff6/lib/lynx/commands.ex)
+
+Leanのプロジェクトで見かけるファイルは、次の役割を持ちます。
+
+| ファイル | 入っているもの |
+| --- | --- |
+| `*.lean` | Leanの定義、主張、証明などのソースコード |
+| `lakefile.lean`または`lakefile.toml` | Lakeが使う、依存ライブラリやビルド対象の設定 |
+| `lean-toolchain` | Elanが選択するLeanのバージョン |
+
+冒頭の`System.find_executable("lake")`は、起動に必要な`lake`というコマンドが見つかるかの確認です。`lake`が見つからないと、証明の内容を検査するところまで進めません。専用Dockerfileでは、Elixir側の環境と、Lakeを同梱したLean 4.35.0を用意しています。
+
+## 4. わざと実装を間違えてみる
+
+**予想：`decode`を「2を引く」に変え、lawと証明はそのままにするとどうなるでしょうか。**
+
+次のセルでは、2章のソースのモジュール名と、引く数だけを変えます。
+
+```elixir
+buggy_source =
+  correct_source
+  |> String.replace("LynxIntroGood", "LynxIntroBuggy")
+  |> String.replace("def decode(x), do: x - 1", "def decode(x), do: x - 2")
+
+[{LynxIntroBuggy, buggy_beam}] = Code.compile_string(buggy_source)
+
+buggy_result =
+  LynxIntroNotebook.verify(buggy_beam, LynxIntroBuggy, "1を足して2を引く", false, lean_debug_root)
+
+Kino.Layout.tabs([
+  {"結果", LynxIntroNotebook.show(buggy_result, [LynxIntroNotebook.observe(LynxIntroBuggy, 5)])},
+  {"Leanの診断", LynxIntroNotebook.diagnostic(buggy_result)}
+])
+```
+
+`5 → 6 → 4`となり、実行結果からも元に戻らないと確認できます。Leanには`x + 1 - 2 = x`という解決できない目標が残り、証明が受理されません。
+
+このノートでは、この失敗を実験の結果として表示します。そのため、後続セルも続けて実行できます。**一般には「証明が通らない」だけで性質が偽だと断定できません。** 証明の書き方が不足している場合もあります。今回は入力5が具体的な反例です。
+
+### 「Leanの診断」は、どう読む？
+
+上のセルの「Leanの診断」タブを開くと、次のような表示を確認できます。7章の実験室でも、例②「2を引く・整数・元に戻る」を選ぶと、同じ目標が残ります。
+
+```text
+unsolved goals
+case integer
+a✝ : Int
+⊢ a✝ + 1 - 2 = a✝
+```
+
+**先頭の`unsolved goals`が、「証明すべきことが残っており、今回の証明が完成しなかった」という表示です。** 結果欄の「証明は受理されませんでした」も、その結果を表しています。
+
+| 表示 | 読み方 |
+| --- | --- |
+| `unsolved goals` | まだ証明できていない目標が残っている |
+| `case integer` | 整数の場合を調べているところ |
+| `a✝ : Int` | `a✝`という名前の、任意の整数を考えている |
+| `⊢ a✝ + 1 - 2 = a✝` | この等式を証明する必要があるが、まだできていない |
+
+`⊢`は「ここから右が、証明すべき結論」という区切りです。`a✝`は、`cases x`で整数の場合に分けた際、その整数値に付けられた名前です。末尾の記号はLeanが内部の変数名に付けた印で、計算の演算子ではありません。フォームに入力した5に固定された値でもありません。[Lean公式の証明状態の読み方](https://lean-lang.org/doc/reference/latest/Tactic-Proofs/Reading-Proof-States/)
+
+残った式を見慣れた`x`で書き直すと、`x + 1 - 2 = x`です。左辺は`x - 1`なので、元の`x`と一致しません。入力5で実行した結果も、次のようになります。
+
+```text
+5 → 1を足して6 → 2を引いて4
+4 ≠ 5
+```
+
+表の`RuntimeError: law roundtrip/1 expects returned false`は、**Elixirで入力5を実行したところ、`expects`の判定がfalseになった**という別の確認結果です。Leanは任意の整数について証明を試み、実行結果の表では具体的な入力5を試しています。
+
+| 確認方法 | 今回の結果 |
+| --- | --- |
+| Leanによる証明の検査 | `unsolved goals`が残り、この証明は受理されなかった |
+| Elixirによる入力5での実行 | 結果が4となり、「元に戻る」という性質の反例が見つかった |
+
+**「証明できなかった」と「主張が間違っている」は区別します。** `unsolved goals`だけなら、証明手順が足りない可能性もあります。今回は入力5という反例もあるため、主張自体が成り立たないと分かります。
+
+なお、結果欄の「この例では想定どおり」は、**教材として、わざと証明が通らない実装を用意している**という意味です。7章のフォームで選ぶ学習者自身の予想とは別です。「受理される」と予想して例②を検査すると、「予想と違いました」と「この例では想定どおり」が同時に表示されることがあります。
+
+## 5. 入力の条件を外してみる
+
+実装を正しいものに戻します。今度は入力条件を`is_integer(x)`から`true`へ変えます。
+
+**予想：すべての入力を対象にしても、同じ証明は通るでしょうか。`:hello`も対象になります。**
+
+```elixir
+unrestricted_source =
+  correct_source
+  |> String.replace("LynxIntroGood", "LynxIntroUnrestricted")
+  |> String.replace("requires: is_integer(x)", "requires: true")
+
+[{LynxIntroUnrestricted, unrestricted_beam}] = Code.compile_string(unrestricted_source)
+
+unrestricted_result =
+  LynxIntroNotebook.verify(
+    unrestricted_beam,
+    LynxIntroUnrestricted,
+    "入力条件を外す",
+    false,
+    lean_debug_root
+  )
+
+Kino.Layout.tabs([
+  {"結果",
+   LynxIntroNotebook.show(
+     unrestricted_result,
+     Enum.map([5, :hello], &LynxIntroNotebook.observe(LynxIntroUnrestricted, &1))
+   )},
+  {"Leanの診断", LynxIntroNotebook.diagnostic(unrestricted_result)}
+])
+```
+
+5なら元に戻ります。しかし`:hello + 1`は`ArithmeticError`になるので、「すべての入力で正常に元に戻る」という主張は成り立ちません。`requires`で**保証する入力の範囲を決めること自体が、仕様の一部**です。
+
+`requires: is_integer(x)`のlawを`:hello`で直接実行すると、条件を満たさないため`ArgumentError`になります。これはLynxのlawが、個別の実行でも入力条件を確認しているためです。
+
+## 6. 弱い性質なら、間違った実装でも通る？
+
+4章の「2を引く」という実装を使い、期待する内容を変えます。
+
+**予想：「元に戻る」の代わりに「整数が返る」だけを確かめたら、証明は通るでしょうか。**
+
+```elixir
+weak_source =
+  buggy_source
+  |> String.replace("LynxIntroBuggy", "LynxIntroWeak")
+  |> String.replace("expects: decode(encode(x)) === x", "expects: is_integer(decode(encode(x)))")
+
+[{LynxIntroWeak, weak_beam}] = Code.compile_string(weak_source)
+
+weak_result =
+  LynxIntroNotebook.verify(weak_beam, LynxIntroWeak, "整数が返ることだけを確かめる", true, lean_debug_root)
+
+LynxIntroNotebook.show(weak_result, [LynxIntroNotebook.observe(LynxIntroWeak, 5)])
+```
+
+証明は通ります。入力5は4になりますが、4も整数だからです。Leanが確認したのは、**書かれた入力条件と性質についての証明**です。「元に戻ってほしい」という、人が書かなかった期待までは確認しません。
+
+ここまでの体験は、次のように整理できます。
+
+| 実装 | 入力条件 | 確かめた性質 | Leanの結果 |
+| --- | --- | --- | --- |
+| 1を足して1を引く | 整数 | 元に戻る | 成功 |
+| 1を足して2を引く | 整数 | 元に戻る | 証明を受理しない |
+| 1を足して1を引く | 制限なし | 元に戻る | 証明を受理しない |
+| 1を足して2を引く | 整数 | 整数が返る | 成功 |
+
+## 7. 予想して試す実験室
+
+例と入力を選び、Leanの結果を予想してから**予想して検査する**を押してください。その都度LynxとLeanを呼び出します。入力xの変更は「手元で試す例」を変え、Leanが検査する主張の範囲は選択した入力条件で決まります。
+
+```elixir
+experiments = %{
+  good: %{module: LynxIntroGood, beam: good_beam, title: "整数なら元に戻る", expected: true},
+  buggy: %{module: LynxIntroBuggy, beam: buggy_beam, title: "1を足して2を引く", expected: false},
+  unrestricted: %{
+    module: LynxIntroUnrestricted,
+    beam: unrestricted_beam,
+    title: "入力条件を外す",
+    expected: false
+  },
+  weak: %{module: LynxIntroWeak, beam: weak_beam, title: "整数が返ることだけを確かめる", expected: true}
+}
+
+experiment_form =
+  Kino.Control.form(
+    [
+      scenario:
+        Kino.Input.select("試す例",
+          good: "① 正しい実装・整数・元に戻る",
+          buggy: "② 2を引く・整数・元に戻る",
+          unrestricted: "③ 正しい実装・条件なし・元に戻る",
+          weak: "④ 2を引く・整数・整数が返る"
+        ),
+      x: Kino.Input.number("手元で試す整数x", default: 5),
+      prediction: Kino.Input.select("Leanの結果を予想", accepted: "証明が受理される", rejected: "証明は受理されない")
+    ],
+    submit: "予想して検査する"
+  )
+
+experiment_frame = Kino.Frame.new()
+Kino.Frame.render(experiment_frame, Kino.Markdown.new("例を選び、結果を予想してからボタンを押してください。"))
+
+Kino.listen(experiment_form, fn %{data: data} ->
+  Kino.Frame.render(experiment_frame, Kino.Markdown.new("Lynxで翻訳し、Leanで検査しています…"))
+
+  try do
+    unless is_integer(data.x), do: raise("手元で試す入力xには整数を入力してください。")
+    example = Map.fetch!(experiments, data.scenario)
+
+    result =
+      LynxIntroNotebook.verify(
+        example.beam,
+        example.module,
+        example.title,
+        example.expected,
+        lean_debug_root
+      )
+
+    matched = data.prediction == :accepted == result.accepted
+
+    observations =
+      Enum.map(
+        if(data.scenario == :unrestricted, do: [data.x, :hello], else: [data.x]),
+        &LynxIntroNotebook.observe(example.module, &1)
+      )
+
+    Kino.Frame.render(
+      experiment_frame,
+      Kino.Layout.grid(
+        [
+          Kino.Markdown.new(
+            if(matched, do: "**予想と一致しました。**", else: "**予想と違いました。入力条件と、確かめた性質を見直してみましょう。**")
+          ),
+          LynxIntroNotebook.show(result, observations),
+          Kino.Layout.tabs([
+            {"実際の検査レポート",
+             Kino.DataTable.new(
+               for r <- result.reports do
+                 %{"翻訳先" => r.module, "状態" => to_string(r.status), "Lean検査時間ms" => r.time_ms}
+               end
+             )},
+            {"Leanの診断", LynxIntroNotebook.diagnostic(result)}
+          ])
+        ],
+        columns: 1
+      )
+    )
+  rescue
+    error ->
+      Kino.Frame.render(
+        experiment_frame,
+        Kino.Markdown.new("**実験を実行できませんでした。**\n\n#{Exception.message(error)}")
+      )
+  end
+end)
+
+Kino.Layout.grid([experiment_form, experiment_frame], columns: 1)
+```
+
+試してみること：例①でxを負の数にする、例②と④を同じxで比べる、例③で整数の実行が成功しても証明全体は通らない理由を考える。
+
+「Leanの診断」の`unsolved goals`や`⊢`の読み方は、4章の「『Leanの診断』は、どう読む？」を参照してください。手元で試すxを変えても、Leanが調べるのは入力条件を満たす任意の値についての性質です。
+
+## 8. 次は「処理量の上限」へ
+
+ここで体験したのは、「入力条件のもとで、書いた性質が成り立つ」という証明の検査です。次のノートでは、性質として**コストモデル上の処理量が、ある式以下になること**を扱います。
+
+| 道具 | この教材での役割 |
+| --- | --- |
+| Lynx | Elixirの関数や条件をLeanで扱える形へ翻訳する |
+| Lean | 与えられた主張について、証明を検査する |
+| reduction_bounds | 対応する関数からコストモデルと上限式を組み立て、Leanで検査する |
+
+「戻り値が正しい」と「処理量が上限以内」は、それぞれ別に確認する性質です。この入門で往復の性質を証明できても、それだけで実行時間やreductions数の上限が得られるわけではありません。
+
+Lynxによる保証は、翻訳とランタイムモデルが適切であることを前提にします。また、対応するコードには制限があります。今回は外部通信や入出力を含まない、整数の加減算だけの例に絞りました。
+
+**次のノート：[解法の計算量を比べる — AtCoder・Advent of Code × reduction_bounds](complexity_comparison.livemd)**
+
+参考：[Lynx README（この教材で使う固定リビジョン）](https://github.com/josevalim/lynx/blob/d74890ac7a446d57b762d0e4fcd3c848146b2ff6/README.md)・[Lynx.Lawsの実装と説明](https://github.com/josevalim/lynx/blob/d74890ac7a446d57b762d0e4fcd3c848146b2ff6/lib/lynx/laws.ex)
