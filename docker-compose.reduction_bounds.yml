@@ -1,0 +1,14 @@
+name: elixir-learning-reduction-bounds
+
+services:
+  livebook:
+    build:
+      context: .
+      dockerfile: Dockerfile.reduction_bounds
+    image: elixir-learning-reduction-bounds:latest
+    ports:
+      - '8080:8080'
+      - '8081:8081'
+    environment:
+      - HTTP_PROXY
+      - HTTPS_PROXY

@@ -15,6 +15,22 @@ livebook  | [Livebook] Application running at http://localhost:8080/?token=xxxxx
 
 表示される URL にアクセスする
 
+### reduction_bounds 専用環境
+
+[解法の計算量比較](livebooks/reduction_bounds/complexity_comparison.livemd)には、専用の`Dockerfile.reduction_bounds`を使用します。Elixir 1.20.2、Elan 4.4.0、Lean 4.35.0（Lake同梱）を含んでいます。
+
+初めて学ぶ場合は、[1. Lynxを体験する](livebooks/reduction_bounds/lynx_intro.livemd)から始め、[2. 解法の計算量比較](livebooks/reduction_bounds/complexity_comparison.livemd)へ進んでください。入門ノートでは、実装・入力条件・確かめたい性質を変えて、LynxとLeanの役割を試せます。
+
+[Qiita記事原稿：Livebook で Lynx と Lean による Elixir の証明を体験する](articles/lynx_lean_livebook.md)も用意しています。
+
+```bash
+docker compose -f docker-compose.reduction_bounds.yml up --build
+```
+
+表示されるURLにアクセスし、`reduction_bounds/lynx_intro.livemd`から始めます。ホスト側のLeanのインストールは不要です。依存ライブラリは、ノートの初回実行時に取得・ビルドされます。
+
+表・グラフ・ダウンロードボタンの表示には、Composeで公開している`8081`番ポートも使用します。画面用の`8080`番とあわせて、ポートの公開設定を確認してください。Composeの設定を変更した後は、上記コマンドでコンテナを再作成し、ブラウザを再読み込みしてください。
+
 ### Livebook と PostgreSQL 、 SQL Server を同時に起動
 
 Apple Silicon の場合、 SQL Server を使用するために Rosetta を使用する必要がある

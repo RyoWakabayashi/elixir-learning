@@ -1,0 +1,42 @@
+FROM ghcr.io/livebook-dev/livebook:0.19.10
+
+# For reduction_bounds: use Elixir 1.20 and preinstall the Lynx Lean toolchain.
+ARG ELIXIR_VERSION=1.20.2
+ARG ELAN_VERSION=4.4.0
+ARG LEAN_VERSION=4.35.0
+ENV ELAN_HOME=/opt/elan \
+    ELAN_TOOLCHAIN=leanprover/lean4:v${LEAN_VERSION}
+ENV PATH=/opt/elixir/bin:${ELAN_HOME}/bin:${PATH}
+
+RUN apt-get update \
+  && apt-get install --no-install-recommends -y ca-certificates curl git unzip zstd \
+  && apt-get clean \
+  && rm -rf /var/lib/apt/lists/* \
+  && otp_release="$(erl -noshell -eval 'io:format("~s", [erlang:system_info(otp_release)]), halt().')" \
+  && mkdir -p /opt/elixir \
+  && curl -fsSL "https://github.com/elixir-lang/elixir/releases/download/v${ELIXIR_VERSION}/elixir-otp-${otp_release}.zip" -o /tmp/elixir.zip \
+  && unzip -q /tmp/elixir.zip -d /opt/elixir \
+  && rm /tmp/elixir.zip \
+  && case "$(dpkg --print-architecture)" in \
+       arm64) elan_arch=aarch64 ;; \
+       amd64) elan_arch=x86_64 ;; \
+       *) echo "Unsupported architecture for Elan" >&2; exit 1 ;; \
+     esac \
+  && elan_setup="$(mktemp -d)" \
+  && curl -fsSL "https://github.com/leanprover/elan/releases/download/v${ELAN_VERSION}/elan-${elan_arch}-unknown-linux-gnu.tar.gz" -o "${elan_setup}/elan.tar.gz" \
+  && tar -xzf "${elan_setup}/elan.tar.gz" -C "${elan_setup}" \
+  && "${elan_setup}/elan-init" -y --no-modify-path --default-toolchain none \
+  && rm -rf "${elan_setup}" \
+  && elan toolchain install "${ELAN_TOOLCHAIN}" \
+  && chmod -R a+rX /opt/elixir "${ELAN_HOME}" \
+  && mix local.hex --force \
+  && mix local.rebar --force \
+  && elixir --version \
+  && lean --version \
+  && lake --version
+
+ENV LIVEBOOK_HOME=/home/livebook
+
+COPY ./livebooks /home/livebook
+
+CMD ["/app/bin/server"]

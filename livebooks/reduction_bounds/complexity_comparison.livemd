@@ -1,0 +1,744 @@
+# 解法の計算量を比べる — AtCoder・Advent of Code × reduction_bounds
+
+前段の[Lynxを体験する](lynx_intro.livemd)では、入力条件・確かめたい性質・証明の関係を、小さな関数で試せます。LynxやLeanが初めての場合は、そちらから始めてください。
+
+このノートでは、既存の問題を題材に、同じ答えを返す解法の処理量が入力サイズとともにどう増えるかを比較します。
+
+| 題材 | 比較する解法 | 元のノート |
+| --- | --- | --- |
+| AtCoder ABC130D — Enough Array | 全区間列挙 / 尺取り法 | [TLE版](../atcoder/abc130/abc130_d/submit_tle.livemd)・[改善版](../atcoder/abc130/abc130_d/submit_1.livemd) |
+| Advent of Code 2024 Day 1 Part 2 | 値ごとに右リストを再走査 / 頻度表を一度作る | [既存の解答](../aoc/2024/2024_day1_part2.livemd) |
+
+比較用の関数は、このノートだけで実行できるように再実装しています。ABC130Dでは入出力とETSを除き、元の二つのアルゴリズムを取り出します。AoCでは既存の繰り返し集計に、頻度表を使う解法を追加します。元の解答ファイルを読み込んだり、変更したりしません。
+
+表示するものは次の三種類です。
+
+* **主要操作の回数**：コードを読んで数えた回数・上限。問題全体の増加傾向を比較します。
+* **Leanで検査する記号的上限**：「要素が最大m個なら、処理量は最大ここまで」という式を求め、その根拠をLeanで確かめます。処理量は、各操作にコストを割り当てたモデルで数えます。詳しくは2章で説明します。
+* **実測値**：同じ入力で実行したBEAMのreductions数と経過時間。測定環境・入力・GCなどに依存します。
+
+これらは別の尺度です。記号的上限のグラフを「実測reductionsの上限」として扱いません。また、上限が小さいだけでは実際に速いとは断定できません。
+
+**実行前の準備：環境と依存関係**
+
+Elixir 1.20以降の1.x、対応するErlang/OTP、Elan、Lean 4.35.0が必要です。Leanは証明の検査に使います。初回は依存関係とLean側のビルドに時間がかかります。
+
+**このリポジトリのDockerを使う場合**：専用の`Dockerfile.reduction_bounds`にElixir 1.20.2、Elan 4.4.0、Lean 4.35.0（Lake同梱）が含まれています。リポジトリのルートで次を実行してください。Leanの手動インストールは不要です。
+
+```shell
+docker compose -f docker-compose.reduction_bounds.yml up --build
+```
+
+表・グラフ・ダウンロードボタンには、専用Composeで公開している`8081`番ポートも必要です。実行済みなのにこれらが空白の場合は、Composeの`8080:8080`・`8081:8081`のポート公開設定を確認し、コンテナの再作成後にブラウザを再読み込みしてください。
+
+**Dockerを使わずに実行する場合**：Livebookを起動する環境で、あらかじめ次を実行してください。
+
+```shell
+# Elan未導入の場合：https://github.com/leanprover/elan の導入手順を実行
+elan toolchain install leanprover/lean4:v4.35.0
+export PATH="$HOME/.elan/bin:$PATH"
+export ELAN_TOOLCHAIN=leanprover/lean4:v4.35.0
+lake --version
+livebook server
+```
+
+別ホストや別のDockerイメージのランタイムでは、そのランタイム内にもLeanが必要です。`lake`が見つからない場合は、起動環境のPATHを直してランタイムを再起動します。AoCの個人入力・ログイン・セッションシークレットは使いません。
+
+依存先の変更で解析範囲が変わらないよう、`reduction_bounds`とLynxのリビジョンを固定しています。`depth: 1`で固定コミットを直接取得します。以下の環境変数変更は、このElixirランタイムにだけ適用されます。
+
+```elixir
+unless System.find_executable("lake") do
+  raise "lake が見つかりません。「実行環境と依存関係」の手順を確認してください。"
+end
+
+System.put_env("ELAN_TOOLCHAIN", "leanprover/lean4:v4.35.0")
+
+Mix.install([
+  {:reduction_bounds,
+   github: "zacky1972/reduction_bounds", ref: "43d73785df803e544b078a5d82f1e0b6b253a4d7", depth: 1},
+  {:lynx,
+   github: "josevalim/lynx", ref: "d74890ac7a446d57b762d0e4fcd3c848146b2ff6", depth: 1, override: true},
+  {:kino, "~> 0.19.1"},
+  {:kino_vega_lite, "~> 0.1.13"}
+])
+```
+
+## 1. 解析対象となる小さな関数
+
+AoCの元の解答にある`Enum.count(right_list, ...)`を、明示的な再帰に置き換えます。`count_equal/2`は、キーと等しい要素の数を返します。どの分岐でもリストを1要素ずつ消費し、最後まで走査します。
+
+`list_length/1`は、値の一致までLeanで確認できる、認識済みの長さ計算との対照例です。Livebook内でコンパイルしたモジュールなので、返されたBEAMバイナリを保持して解析に渡します。
+
+```elixir
+[{ComplexityKernels, kernel_beam}] =
+  Code.compile_string("""
+  defmodule ComplexityKernels do
+    @compile :debug_info
+
+    def count_equal(_key, []), do: 0
+
+    def count_equal(key, [head | tail]) when head === key,
+      do: 1 + count_equal(key, tail)
+
+    def count_equal(key, [_head | tail]), do: count_equal(key, tail)
+
+    def list_length([]), do: 0
+    def list_length([_head | tail]), do: 1 + list_length(tail)
+  end
+  """)
+```
+
+## 2. reduction_boundsで式を求め、Leanで検査する
+
+**「入力がこの条件を満たすなら、処理量は最大ここまで」と表す式を作り、その式を導く証明をLeanで検査します。** 「記号的」「上限」「Leanで検査する」の三つに分けて見てみましょう。
+
+### 「上限」：その条件で超えることがない値
+
+1章の`list_length/1`は、リストから要素を一つずつ取り除き、最後に空リストに到達すると終了します。たとえば`[8, 3, 8]`なら、要素を処理する段階が3回、空リストで終了する段階が1回あります。
+
+ここでは、この二つの段階に処理コストを割り当てます。**プログラムのどの操作を、どのコストで数えるかを決めたルールが「コストモデル」です。** 1要素分のコストには、要素の有無の判定、次の呼出し、戻ってきた値への加算などをまとめて含めます。
+
+| 記号 | この例での意味 |
+| --- | --- |
+| `m` | 入力リストの要素数の上限 |
+| `E` | 空リストで終了する段階のコスト |
+| `S` | 1要素を処理する段階のコストの上限。残りのリストを処理する分は除く |
+
+要素が最大`m`個なら、1要素を処理する段階は最大`m`回です。したがって、モデルで数えた処理量について、次の上限を考えられます。
+
+**`モデルで数えた処理量 ≤ E + m × S`**
+
+「上限」は、条件を満たすどの入力でも超えない値です。要素が少ない場合や途中で終了する関数では、実際のモデル上の処理量が上限より小さくなることもあります。
+
+### 「記号的」：大きさやコストを文字のまま残す
+
+上の式では、入力サイズや各段階のコストを`m`、`E`、`S`という文字で表しました。これが「記号的」の意味です。入力サイズを変えたときの上限を、同じ式から求められます。
+
+説明用に`E = 2`、`S = 3`とすると、式は`2 + 3m`になります。
+
+| リストの要素数の上限m | 上限の計算 | モデル上の処理量の上限 |
+| --- | --- | --- |
+| 0個 | `2 + 0 × 3` | 2 |
+| 3個 | `2 + 3 × 3` | 11 |
+| 10個 | `2 + 10 × 3` | 32 |
+
+これらの数字の単位は、ここで割り当てた**モデル上のコスト単位**です。たとえば「32」は、32ミリ秒やBEAMの32 reductionsという意味ではありません。このノートの「全操作 = 1」という設定では、`list_length/1`の終了段階は2単位、1要素分は3単位となり、この例と同じ式になります。
+
+### Leanは、この式を導く証明を検査する
+
+Leanは、数学の証明がルールに従っているかを確かめる道具です。この例では、次のような考え方を証明として検査します。
+
+1. 空リストなら、終了時のコスト`E`で収まる。
+2. 残りのリストのコストが上限以内なら、要素を一つ戻した場合も、最大`S`を加えた上限以内に収まる。
+3. この関係から、**すべての要素数について**`E + m × S`以内に収まることが導ける。
+
+このように、一つ短いリストから一つ長いリストへと主張をつなぐ証明を「数学的帰納法」と呼びます。数件の入力を実行するテストに加えて、モデルのルールと入力条件を満たすすべての場合について、式が成り立つ根拠を検査します。
+
+### このノートの「成功」は、何を確認した結果か
+
+`reduction_bounds`は、対応する関数の形を調べてコストモデルと上限式を作り、Leanに証明を検査させます。以下のセルの**Lean欄の「成功」は、「このモデルと入力条件のもとで、上限式の証明が通った」こと**を表します。
+
+| 関数 | 関数が返すもの | このノートでLeanが検査する範囲 |
+| --- | --- | --- |
+| `list_length/1` | リストの要素数 | モデル上のコストの上限と、変換された関数との戻り値の一致 |
+| `count_equal/2` | 指定した値の出現回数 | モデル上のコストの上限。戻り値が一致数になることは4章のテストで確認 |
+
+`count_equal/2`の結果の`value_model: nil`は、戻り値の一致まで確認する追加のモデルを、この解析では付けていないことを示します。
+
+この式を**実際のBEAMのreductions数の上限**として使うには、モデルに割り当てたコストが、その実行環境で発生するreductions数を十分にカバーするという別の根拠が必要です。このノートでは、モデル上の上限と実測のreductions数を、それぞれ別のグラフで見比べます。
+
+以下のセルは実際に`infer_list_bound/2`を呼び、検査に成功した結果を後続のグラフに渡します。ライブラリがLynxの場所をMixプロジェクト経由で調べるため、Livebookでは`Mix.in_install_project/1`の中で解析を実行します。
+
+```elixir
+bounds =
+  for name <- [:count_equal, :list_length], into: %{} do
+    arity = if name == :count_equal, do: 2, else: 1
+
+    result =
+      Mix.in_install_project(fn ->
+        ReductionBounds.infer_list_bound({ComplexityKernels, name, arity},
+          beam_binaries: [kernel_beam],
+          timeout: 180_000
+        )
+      end)
+
+    case result do
+      {:ok, bound} ->
+        unless bound.metric == :symbolic_cost and bound.reports != [] and
+                 Enum.all?(bound.reports, &(&1.status == :ok)) do
+          raise "検証結果を確認できませんでした: #{inspect(bound)}"
+        end
+
+        {name, bound}
+
+      {:error, reason} ->
+        raise "#{name} の解析またはLean検証に失敗しました: #{inspect(reason, limit: 30)}"
+    end
+  end
+
+Kino.DataTable.new(
+  for {name, bound} <- Enum.sort(bounds) do
+    %{
+      "関数" => "#{name}/#{if name == :count_equal, do: 2, else: 1}",
+      "尺度" => "symbolic_cost",
+      "Lean" => "成功",
+      "値モデル" => inspect(bound.value_model),
+      "入力領域" => inspect(bound.domain),
+      "上限の式（APIの出力）" => inspect(bound.refined_upper_bound, limit: :infinity)
+    }
+  end
+)
+```
+
+## 3. 比較する解法
+
+### AtCoder ABC130D — Enough Array
+
+[問題](https://atcoder.jp/contests/abc130/tasks/abc130_d)：正の整数列について、和が`k`以上の連続部分列の個数を求めます。
+
+* **全区間列挙**：左端ごとに右端を動かし、和を更新します。区間を調べる回数は正確に`n(n + 1) / 2`回です。元のTLE版と同じ二重走査を、ETSへの区間和の保存なしで実装します。
+* **尺取り法**：右端を戻さず、和が`k`以上になるまで進めます。正の整数という条件から、右端をそれ以上伸ばした区間もすべて条件を満たします。左端と右端の移動はそれぞれ最大`n`回、合計最大`2n`回です。負の数を含む入力には使えません。
+
+ここで数えるのは「区間の評価」と「ポインタの移動」です。操作の内容が異なるので、縦軸の数値だけで速度を比較するものではありません。これらの問題全体の回数式は、コードからの手動解析です。
+
+### Advent of Code 2024 Day 1 Part 2
+
+[問題](https://adventofcode.com/2024/day/1)：左列の各値に、右列での出現回数を掛けて足し合わせます。
+
+* **再走査・元のEnum版**：既存の解答と同じ`Enum.count/2`を使います。左列`n`件・右列`m`件なら比較は正確に`nm`回です。
+* **再走査・解析対象版**：`Enum.count/2`を上で解析した`count_equal/2`に置き換えます。比較回数と結果は同じですが、実測の定数は異なることがあります。
+* **頻度表**：右列を一度読み、値ごとの出現回数を保持します。右列`m`件の登録・更新と左列`n`件の照会を行います。このグラフの主要操作数は`m + n`回です。
+
+頻度表の`m + n`は、マップ内部の探索回数を含みません。マップを定数時間と近似するとO(n + m)、異なる値の数を`u`としてマップ操作をO(log u)で評価するとO((n + m) log u)という見方になります。どちらも、このノートでLeanが証明した主張ではありません。多倍長整数の演算・入出力・文字列の解析も理論の操作回数には含めません。
+
+```elixir
+defmodule ComplexitySolutions do
+  # ABC130D: 各左端について、その左端からの全区間を調べる。
+  def enough_quadratic(xs, k), do: suffixes(xs, k, 0)
+
+  defp suffixes([], _k, total), do: total
+
+  defp suffixes([_ | tail] = xs, k, total) do
+    {_sum, count} =
+      Enum.reduce(xs, {0, 0}, fn x, {sum, count} ->
+        next = sum + x
+        {next, count + if(next >= k, do: 1, else: 0)}
+      end)
+
+    suffixes(tail, k, total + count)
+  end
+
+  # leftとrightは同じ不変リスト上の異なる位置。要素への添字アクセスを使わない。
+  def enough_window(xs, k) do
+    window(xs, xs, length(xs), k, 0, 0, 0)
+  end
+
+  defp window([], _right, _n, _k, _sum, _used, total), do: total
+
+  defp window([head | tail], right, n, k, sum, used, total) do
+    {right, sum, used} = extend(right, sum, used, k)
+
+    if sum < k do
+      total
+    else
+      # used個目が最初の成立点。それ以降の右端でも成立する。
+      window(tail, right, n, k, sum - head, used, total + n - used + 1)
+    end
+  end
+
+  defp extend([head | tail], sum, used, k) when sum < k,
+    do: extend(tail, sum + head, used + 1, k)
+
+  defp extend(right, sum, used, _k), do: {right, sum, used}
+
+  # 元ノートのEnum.map + Enum.count + Enum.sum。
+  def similarity_enum(left, right) do
+    left
+    |> Enum.map(fn value -> value * Enum.count(right, &(&1 == value)) end)
+    |> Enum.sum()
+  end
+
+  # count_equal/2が、実際にこの解法の内側ループとして使われる。
+  def similarity_kernel(left, right) do
+    left
+    |> Enum.map(fn value -> value * ComplexityKernels.count_equal(value, right) end)
+    |> Enum.sum()
+  end
+
+  def similarity_frequencies(left, right) do
+    frequencies = Enum.frequencies(right)
+    Enum.reduce(left, 0, fn value, sum -> sum + value * Map.get(frequencies, value, 0) end)
+  end
+end
+```
+
+## 4. 同じ答えになることを確認する
+
+公式サンプルに加え、小さな入力を列挙して比較します。ABC130Dは長さ0〜5・各要素1〜3・閾値1〜16、AoCは長さ0〜3・各要素0〜2の左右リストを組み合わせます。サンプルやテストの成功は、全入力に対する形式的証明とは区別してください。
+
+```elixir
+defmodule ComplexityChecks do
+  alias ComplexitySolutions, as: S
+
+  def lists(_alphabet, 0), do: [[]]
+
+  def lists(alphabet, size) do
+    for head <- alphabet, tail <- lists(alphabet, size - 1), do: [head | tail]
+  end
+
+  def assert_equal!(a, b, context) do
+    unless a == b, do: raise("結果が一致しません: #{inspect({context, a, b})}")
+  end
+
+  def run! do
+    samples = [
+      {[6, 1, 2, 7], 10, 2},
+      {[3, 3, 3], 5, 3},
+      {[103, 35322, 232, 342, 21099, 90000, 18843, 9010, 35221, 19352], 53462, 36}
+    ]
+
+    for {xs, k, expected} <- samples do
+      assert_equal!(S.enough_quadratic(xs, k), expected, {:abc130d_sample, xs, k})
+      assert_equal!(S.enough_window(xs, k), expected, {:abc130d_sample, xs, k})
+    end
+
+    abc_inputs = for size <- 0..5, xs <- lists(1..3, size), k <- 1..16, do: {xs, k}
+
+    for {xs, k} <- abc_inputs do
+      assert_equal!(S.enough_quadratic(xs, k), S.enough_window(xs, k), {xs, k})
+    end
+
+    left = [3, 4, 2, 1, 3, 3]
+    right = [4, 3, 5, 3, 9, 3]
+
+    for result <- [
+          S.similarity_enum(left, right),
+          S.similarity_kernel(left, right),
+          S.similarity_frequencies(left, right)
+        ] do
+      assert_equal!(result, 31, :aoc_sample)
+    end
+
+    short_lists = for size <- 0..3, xs <- lists(0..2, size), do: xs
+
+    for left <- short_lists, right <- short_lists do
+      reference = S.similarity_enum(left, right)
+      assert_equal!(S.similarity_kernel(left, right), reference, {left, right})
+      assert_equal!(S.similarity_frequencies(left, right), reference, {left, right})
+    end
+
+    for xs <- short_lists, key <- -1..3 do
+      assert_equal!(
+        ComplexityKernels.count_equal(key, xs),
+        Enum.count(xs, &(&1 == key)),
+        {:kernel, key, xs}
+      )
+
+      assert_equal!(ComplexityKernels.list_length(xs), length(xs), {:length, xs})
+    end
+
+    %{
+      abc130d_inputs: length(abc_inputs),
+      aoc_pairs: length(short_lists) ** 2,
+      kernel_cases: length(short_lists) * 5,
+      samples: :ok
+    }
+  end
+end
+
+check_summary = ComplexityChecks.run!()
+Kino.Markdown.new("サンプル・網羅比較が成功しました。\n\n`#{inspect(check_summary)}`")
+```
+
+## 5. 上限式を評価する・新しいプロセスで計測する
+
+記号的上限は、各コスト記号に非負の値を割り当ててグラフにします。「全操作=1」と「加算=3、再帰呼出し=2、その他=1」の二つを切り替えられます。どちらも説明用の仮定であり、BEAMに対して校正した値ではありません。式の演算を解釈できないときはエラーにします。
+
+実測は各回を新しいプロセスで行い、入力生成とプロセスへの入力コピーを測定区間から除きます。開始前にGCを行い、関数実行中のGCは含めます。各解法を1回ウォームアップした後、指定回数の中央値を取ります。プロセス単位のreductions差分には測定処理の小さな固定費が含まれ、実行時間にはOSの待ち時間も入り得ます。
+
+最終結果は全解法で一致することを確認します。時間切れは明示的なエラーとして表示し、架空の測定点で埋めません。
+
+```elixir
+defmodule ComplexityLab do
+  alias ComplexitySolutions, as: S
+
+  def weights(:unit), do: %{dispatch: 1, value: 1, recursive_call: 1, addition: 1}
+  def weights(:weighted), do: %{dispatch: 1, value: 1, recursive_call: 2, addition: 3}
+
+  def eval(value, _n, _weights) when is_integer(value) and value >= 0, do: value
+  def eval(:n, n, _weights), do: n
+  def eval({:charge, _clause, kind}, _n, weights), do: Map.fetch!(weights, kind)
+  def eval({:add, a, b}, n, w), do: eval(a, n, w) + eval(b, n, w)
+  def eval({:mul, a, b}, n, w), do: eval(a, n, w) * eval(b, n, w)
+  def eval({:max, a, b}, n, w), do: max(eval(a, n, w), eval(b, n, w))
+  def eval({:sub, a, b}, n, w), do: max(eval(a, n, w) - eval(b, n, w), 0)
+
+  def eval({:if_zero, test, zero, positive}, n, w) do
+    eval(if(eval(test, n, w) == 0, do: zero, else: positive), n, w)
+  end
+
+  def formula(value) when is_integer(value), do: to_string(value)
+  def formula(:n), do: "m"
+  def formula({:charge, clause, kind}), do: "c[#{clause},#{kind}]"
+  def formula({:add, a, b}), do: "(#{formula(a)} + #{formula(b)})"
+  def formula({:mul, a, b}), do: "#{formula(a)} × #{formula(b)}"
+  def formula({:max, a, b}), do: "max(#{formula(a)}, #{formula(b)})"
+  def formula({:sub, a, b}), do: "max(#{formula(a)} − #{formula(b)}, 0)"
+
+  def formula({:if_zero, test, zero, positive}),
+    do: "if #{formula(test)} = 0 then #{formula(zero)} else #{formula(positive)}"
+
+  def sizes(max_n), do: Stream.iterate(16, &(&1 * 2)) |> Enum.take_while(&(&1 <= max_n))
+
+  def input(:atcoder, n, :mixed) do
+    xs = for i <- 1..n, do: rem(i * 17, 9) + 1
+    {xs, div(Enum.sum(xs), 2) + 1}
+  end
+
+  def input(:atcoder, n, :repeat), do: {List.duplicate(1, n), 1}
+  def input(:atcoder, n, :miss), do: {List.duplicate(1, n), n + 1}
+
+  def input(:aoc, n, :mixed) do
+    {Enum.map(1..n, &rem(&1, 101)), Enum.map(1..n, &rem(&1 * 7, 113))}
+  end
+
+  def input(:aoc, n, :repeat), do: {List.duplicate(3, n), List.duplicate(3, n)}
+  def input(:aoc, n, :miss), do: {List.duplicate(1, n), List.duplicate(2, n)}
+
+  def variants(:atcoder, {xs, k}) do
+    [
+      {"全区間列挙", fn -> S.enough_quadratic(xs, k) end},
+      {"尺取り法", fn -> S.enough_window(xs, k) end}
+    ]
+  end
+
+  def variants(:aoc, {left, right}) do
+    [
+      {"再走査・Enum", fn -> S.similarity_enum(left, right) end},
+      {"再走査・解析対象", fn -> S.similarity_kernel(left, right) end},
+      {"頻度表", fn -> S.similarity_frequencies(left, right) end}
+    ]
+  end
+
+  def measure(fun, timeout \\ 5_000) do
+    task =
+      Task.async(fn ->
+        :erlang.garbage_collect()
+        {:reductions, before} = Process.info(self(), :reductions)
+        start = System.monotonic_time()
+        result = fun.()
+        elapsed = System.monotonic_time() - start
+        {:reductions, after_count} = Process.info(self(), :reductions)
+
+        %{
+          result: result,
+          reductions: after_count - before,
+          microseconds: System.convert_time_unit(elapsed, :native, :nanosecond) / 1_000
+        }
+      end)
+
+    case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
+      {:ok, sample} -> sample
+      _ -> raise "1回の計測が#{timeout}ms以内に完了しません。最大nを小さくしてください。"
+    end
+  end
+
+  def median(values), do: values |> Enum.sort() |> Enum.at(div(length(values), 2))
+
+  def benchmark(problem, n, pattern, repeats) do
+    functions = variants(problem, input(problem, n, pattern))
+
+    warmups = for {_name, fun} <- functions, do: measure(fun).result
+    [expected | others] = warmups
+    Enum.each(others, &ComplexityChecks.assert_equal!(&1, expected, {:warmup, problem, n}))
+
+    # 試行ごとに計測順序を回転させ、常に同じ解法が先になることを避ける。
+    samples =
+      for trial <- 0..(repeats - 1),
+          {name, fun} <-
+            Enum.drop(functions, rem(trial, length(functions))) ++
+              Enum.take(functions, rem(trial, length(functions))) do
+        sample = measure(fun)
+        ComplexityChecks.assert_equal!(sample.result, expected, {problem, n, name})
+        {name, sample}
+      end
+
+    for {name, _fun} <- functions do
+      own = for {^name, sample} <- samples, do: sample
+
+      %{
+        n: n,
+        solution: name,
+        reductions: median(Enum.map(own, & &1.reductions)),
+        microseconds: median(Enum.map(own, & &1.microseconds)),
+        result: expected,
+        repeats: repeats
+      }
+    end
+  end
+
+  def operation_rows(:atcoder, sizes) do
+    for n <- sizes,
+        {name, value} <- [{"全区間列挙：評価回数", div(n * (n + 1), 2)}, {"尺取り法：移動回数の上限", 2 * n}] do
+      %{n: n, solution: name, value: value}
+    end
+  end
+
+  def operation_rows(:aoc, sizes) do
+    for n <- sizes, {name, value} <- [{"再走査：比較回数", n * n}, {"頻度表：登録・照会回数", 2 * n}] do
+      %{n: n, solution: name, value: value}
+    end
+  end
+
+  def bound_rows(bounds, sizes, mode) do
+    for {name, bound} <- Enum.sort(bounds), m <- sizes do
+      %{
+        n: m,
+        solution: "#{name}/#{if name == :count_equal, do: 2, else: 1}",
+        value: eval(bound.refined_upper_bound, m, weights(mode))
+      }
+    end
+  end
+
+  def chart(rows, field, title, y_title, logarithmic) do
+    scale = if logarithmic, do: %{"type" => "log", "base" => 2}, else: %{"zero" => true}
+
+    VegaLite.from_spec(%{
+      "width" => 640,
+      "height" => 300,
+      "title" => title,
+      "data" => %{"values" => rows},
+      "mark" => %{"type" => "line", "point" => true},
+      "encoding" => %{
+        "x" => %{
+          "field" => "n",
+          "type" => "quantitative",
+          "title" => "入力サイズ n（上限グラフでは m）",
+          "scale" => scale
+        },
+        "y" => %{"field" => field, "type" => "quantitative", "title" => y_title, "scale" => scale},
+        "color" => %{
+          "field" => "solution",
+          "type" => "nominal",
+          "title" => "解法 / 関数",
+          "legend" => %{"orient" => "top", "direction" => "horizontal"}
+        },
+        "tooltip" => [
+          %{"field" => "solution", "type" => "nominal"},
+          %{"field" => "n", "type" => "quantitative"},
+          %{"field" => field, "type" => "quantitative", "format" => ",.2f"}
+        ]
+      }
+    })
+    |> Kino.VegaLite.new()
+  end
+
+  def run(config, bounds) do
+    unless config.max_n in [64, 128, 256, 512, 1024, 2048] and
+             config.repeats in [3, 5, 7] and config.problem in [:atcoder, :aoc] and
+             config.pattern in [:mixed, :repeat, :miss] and config.weights in [:unit, :weighted] do
+      raise "比較条件が不正です。"
+    end
+
+    sizes = sizes(config.max_n)
+    rows = Enum.flat_map(sizes, &benchmark(config.problem, &1, config.pattern, config.repeats))
+    operations = operation_rows(config.problem, sizes)
+    symbolic = bound_rows(bounds, sizes, config.weights)
+    logarithmic = config.logarithmic
+    title = if config.problem == :atcoder, do: "ABC130D", else: "AoC 2024 Day 1 Part 2"
+
+    table =
+      for row <- rows do
+        %{
+          "n" => row.n,
+          "解法" => row.solution,
+          "答え" => row.result,
+          "reductions 中央値" => row.reductions,
+          "時間 μs 中央値" => Float.round(row.microseconds, 2),
+          "試行数" => row.repeats
+        }
+      end
+
+    {rows,
+     Kino.Layout.grid(
+       [
+         Kino.Markdown.new(
+           "### #{title}\n\nパターン：`#{config.pattern}` / 最大n：#{config.max_n} / " <>
+             "#{config.repeats}回の中央値。全測定で解法間の答えの一致を確認しました。\n\n" <>
+             "AoCでは左右同数（m = n）です。入力生成・入出力・Lean検証時間を実測に含めません。"
+         ),
+         Kino.Layout.tabs([
+           {"主要操作の回数", chart(operations, "value", "手動解析：問題全体の主要操作", "操作回数 / 上限", logarithmic)},
+           {"実測 reductions",
+            chart(rows, "reductions", "実測：BEAM reductions", "reductions 中央値", logarithmic)},
+           {"実測 時間", chart(rows, "microseconds", "実測：経過時間", "μs 中央値", logarithmic)},
+           {"数値一覧", Kino.DataTable.new(table)}
+         ]),
+         Kino.Markdown.new(
+           "### reduction_bounds：1回のリスト走査\n\n" <>
+             "以下は選択した問題全体のグラフではなく、解析済みの2関数を長さmのリストに1回適用した" <>
+             "**コストモデルの上限**です。重み：`#{inspect(weights(config.weights))}`。\n\n" <>
+             "`count_equal/2`はAoCの「再走査・解析対象」版で実際に呼び出します。" <>
+             "AtCoder全体・頻度表・Enum版の形式的な上限は、この解析結果からは得られません。"
+         ),
+         chart(
+           symbolic,
+           "value",
+           "Lean検査済み：関数単体の記号的上限に仮の重みを代入",
+           "仮のコスト単位（reductionsではありません）",
+           logarithmic
+         )
+       ],
+       columns: 1
+     )}
+  end
+end
+```
+
+## 6. 比較ダッシュボード
+
+「問題」「入力パターン」「最大n」を変えて**比較する**を押します。両方の問題を切り替えて試してください。「全成立 / 全一致」では、ABC130Dの閾値を1、AoCの全要素を3にします。「成立なし / 一致なし」では、それぞれ答えが0になる入力を使います。
+
+対数軸では、入力を2倍にしたとき約4倍になる二次の増加と、約2倍になる一次の増加を見比べられます。細かな実測時間の差は揺れるので、入力サイズを大きくしたときの傾向も見てください。測定の最大nは2048、1試行の時間上限は5秒です。
+
+```elixir
+defaults = %{
+  problem: :atcoder,
+  pattern: :mixed,
+  max_n: 512,
+  repeats: 3,
+  weights: :unit,
+  logarithmic: true
+}
+
+comparison_form =
+  Kino.Control.form(
+    [
+      problem: Kino.Input.select("問題", atcoder: "AtCoder ABC130D", aoc: "AoC 2024 Day 1 Part 2"),
+      pattern: Kino.Input.select("入力パターン", mixed: "混合", repeat: "全成立 / 全一致", miss: "成立なし / 一致なし"),
+      max_n:
+        Kino.Input.select("最大n", Enum.map([64, 128, 256, 512, 1024, 2048], &{&1, to_string(&1)}),
+          default: 512
+        ),
+      repeats: Kino.Input.select("測定回数", [{3, "3回"}, {5, "5回"}, {7, "7回"}]),
+      weights:
+        Kino.Input.select("記号的コストの仮の重み", unit: "全操作 = 1", weighted: "加算 = 3、再帰呼出し = 2、その他 = 1"),
+      logarithmic: Kino.Input.checkbox("対数軸を使う", default: true)
+    ],
+    submit: "比較する"
+  )
+
+comparison_frame = Kino.Frame.new()
+
+Kino.listen(comparison_form, fn %{data: config} ->
+  Kino.Frame.render(comparison_frame, Kino.Markdown.new("計測しています…"))
+
+  try do
+    {_rows, view} = ComplexityLab.run(config, bounds)
+    Kino.Frame.render(comparison_frame, view)
+  rescue
+    error ->
+      Kino.Frame.render(
+        comparison_frame,
+        Kino.Markdown.new("**比較に失敗しました。**\n\n#{Exception.message(error)}")
+      )
+  end
+end)
+
+{initial_measurements, initial_view} = ComplexityLab.run(defaults, bounds)
+Kino.Frame.render(comparison_frame, initial_view)
+Kino.Layout.grid([comparison_form, comparison_frame], columns: 1)
+```
+
+## 7. 式を読んで、実測とつなげる
+
+`count_equal/2`の入力サイズ記号はAPIでは`n`ですが、この説明では右列の長さ`m`と呼びます。解析が返した式を、そのまま人が読める形で表示します。
+
+```elixir
+count_formula = ComplexityLab.formula(bounds.count_equal.refined_upper_bound)
+length_formula = ComplexityLab.formula(bounds.list_length.refined_upper_bound)
+
+Kino.Markdown.new("""
+### 解析から得た式
+
+* 一致数の走査：`C(m) = #{count_formula}`
+* 長さの走査：`L(m) = #{length_formula}`
+
+`c[節番号,操作]`は非負のコスト記号です。各節の`dispatch`は、その節に到達するまでの判定を含みます。
+
+AoCの再走査版は一致数の走査を左列の各要素につき1回、合計n回呼びます。
+したがって、**この走査モデルの呼出し分だけ**を合計すると `n × C(m)` です。
+外側のmap・sum、乗算、関数間呼出しなどの追加コストは、この式に含まれません。
+また、呼出し回数との合成はここでの手動の議論であり、問題全体のLean証明ではありません。
+係数を固定すると `C(m)` は一次式なので、この部分はO(nm)、左右同数ならO(n²)になります。
+
+頻度表版ではこの内側の全走査を取り除きます。何が速くなるかを
+「二重ループを消した」という操作回数の説明と、実測グラフの両方で確認できます。
+
+ABC130Dの尺取り法も、二重に見えるループの内側で右端を戻さないことがポイントです。
+各左端からやり直す全区間列挙と異なり、右端の移動回数は全体で最大n回です。
+この回数の議論は手動解析で、`reduction_bounds`による尺取り法全体の証明ではありません。
+""")
+```
+
+## 8. 実行環境と結果を保存する
+
+このセルでは、**最初に表示した既定条件の測定結果**をCSVとしてダウンロードできます。フォームで変更した後の測定は画面に表示されますが、このCSVには入りません。既定結果の環境・証明範囲も別のテキストに記録します。記号の重みを実測reductionsにフィットさせても、それだけでは保証付きの上限にはなりません。
+
+```elixir
+csv =
+  "n,solution,reductions_median,microseconds_median,result,repeats\n" <>
+    Enum.map_join(initial_measurements, "\n", fn row ->
+      "#{row.n},#{row.solution},#{row.reductions},#{row.microseconds},#{row.result},#{row.repeats}"
+    end) <> "\n"
+
+{lake_version, 0} = System.cmd("lake", ["--version"])
+
+environment_report = """
+Elixir: #{System.version()}
+OTP: #{System.otp_release()}
+ERTS: #{:erlang.system_info(:version)}
+Schedulers online: #{:erlang.system_info(:schedulers_online)}
+Word size: #{:erlang.system_info(:wordsize)}
+System: #{:erlang.system_info(:system_version)}
+Lake: #{String.trim(lake_version)}
+reduction_bounds: 43d73785df803e544b078a5d82f1e0b6b253a4d7
+Lynx: d74890ac7a446d57b762d0e4fcd3c848146b2ff6
+Measured at (UTC): #{DateTime.utc_now()}
+Configuration: #{inspect(defaults)}
+Checks: #{inspect(check_summary)}
+count_equal bound: #{inspect(bounds.count_equal.refined_upper_bound)}
+count_equal value model: #{inspect(bounds.count_equal.value_model)}
+list_length bound: #{inspect(bounds.list_length.refined_upper_bound)}
+list_length value model: #{inspect(bounds.list_length.value_model)}
+Scope: symbolic per-kernel cost model; no ERTS-reduction upper-bound claim.
+Measurement: fresh process per trial, one warmup, medians; input generation and parsing excluded.
+"""
+
+Kino.Layout.grid(
+  [
+    Kino.Download.new(fn -> csv end, filename: "complexity_comparison.csv", label: "既定条件のCSV"),
+    Kino.Download.new(fn -> environment_report end,
+      filename: "complexity_environment.txt",
+      label: "環境・検証範囲"
+    ),
+    Kino.Markdown.new("```text\n#{environment_report}\n```")
+  ],
+  columns: 1
+)
+```
+
+## 9. 別の問題を追加するとき
+
+1. 入出力を除いた、同じ入力を取り同じ答えを返す解法を用意します。解法が使える入力条件も書きます。
+2. サンプルと小さな入力で結果を比較します。サイズ0・1、重複、成立しない場合も含めます。
+3. 内側で繰り返す処理を調べ、対応する形なら`infer_list_bound/2`などに渡します。未対応の処理や外部呼出しを含む場合、解析済みとして表示しません。
+4. 手動の回数式・モデルの形式的上限・実測を区別してグラフに追加します。複数変数がある場合は、今回のAoCの`m = n`のように固定した関係を明記します。
+
+### 参考
+
+* [reduction_bounds README（固定リビジョン）](https://github.com/zacky1972/reduction_bounds/blob/43d73785df803e544b078a5d82f1e0b6b253a4d7/README.md)
+* [証明と適用範囲](https://github.com/zacky1972/reduction_bounds/blob/43d73785df803e544b078a5d82f1e0b6b253a4d7/docs/proof.md)
+* [Kino](https://hexdocs.pm/kino/)・[Kino.VegaLite](https://hexdocs.pm/kino_vega_lite/Kino.VegaLite.html)
+
+このノートがLeanで検査するのは、明記した関数のモデル上の上限です。実際のBEAMの課金規則と対応づけるには、対象バージョン・GC・整数表現・組み込み関数の中断と再開などを考慮する別の根拠が必要です。
