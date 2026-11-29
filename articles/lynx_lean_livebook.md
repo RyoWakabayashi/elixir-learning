@@ -2,15 +2,21 @@
 
 ## はじめに
 
-AtCoder や Advent of Code を解いていると、同じ問題に対して複数の解法を試したくなります
+この記事は Elixir Advent Calendar 2026 の9日目（12月9日）の記事です
 
-答えが同じになることを確認しつつ、処理量や実行時間を比較できると面白そうです
+https://qiita.com/advent-calendar/2026/elixir
 
-そのために調べていたのが、Elixir の関数の処理量をモデル化し、上限の証明を Lean で検査する [reduction_bounds](https://github.com/zacky1972/reduction_bounds) です
+先日、@zacky1972 さんから、Lean / Lynx と、それらを使って作られた reduction_bounds を紹介していただきました
 
-ただ、その前に「Lean で証明を検査するとはどういうことなのか」を理解しておきたくなりました
+Lynx は José Valim さんが開発している、Elixir / Erlang のコードについて Lean で証明を書くためのツールです
 
-そこで、Elixir の小さな関数を変更しながら、Lynx と Lean を試せる Livebook のノートブックを作りました
+一緒に紹介していただいた reduction_bounds は、Elixir の関数の処理量をモデル化し、上限の証明を Lean で検査するライブラリです
+
+https://github.com/zacky1972/reduction_bounds
+
+まずは Lynx を試してみて、Lean が書けなくても AI に証明を書かせればよい、というお話もいただいたので、実際に動かしながら「証明を検査する」とはどういうことなのかを確かめてみることにしました
+
+そこで、Elixir の小さな関数を変更しながら Lynx と Lean を試せる Livebook のノートブックを作りました
 
 本記事では、そのノートブックで次のことを試します
 
@@ -21,13 +27,15 @@ AtCoder や Advent of Code を解いていると、同じ問題に対して複�
 
 サンプルのリポジトリーはこちらです
 
-[elixir-learning](https://github.com/RyoWakabayashi/elixir-learning)
+https://github.com/RyoWakabayashi/elixir-learning
 
 使用するノートブックは `livebooks/reduction_bounds/lynx_intro.livemd` です
 
+https://github.com/RyoWakabayashi/elixir-learning/blob/main/livebooks/reduction_bounds/lynx_intro.livemd
+
 Livebook 自体の基本操作については、以前の記事も参照してください
 
-[Livebook のはじめ方](https://qiita.com/RyoWakabayashi/items/dc82ad3ed866d58a8acf)
+https://qiita.com/RyoWakabayashi/items/dc82ad3ed866d58a8acf
 
 ## 実行環境
 
@@ -107,9 +115,9 @@ Lean は数学の主張と証明をコードで書ける言語でもあります
 
 今回は、Elixir で書いた関数について「どの入力で、何が成り立つのか」を確かめるために使います
 
-[Lynx の説明はこちら](https://github.com/josevalim/lynx/blob/d74890ac7a446d57b762d0e4fcd3c848146b2ff6/README.md)
+https://github.com/josevalim/lynx/blob/d74890ac7a446d57b762d0e4fcd3c848146b2ff6/README.md
 
-[Lake の説明はこちら](https://lean-lang.org/doc/reference/latest/Build-Tools-and-Distribution/Lake/)
+https://lean-lang.org/doc/reference/latest/Build-Tools-and-Distribution/Lake/
 
 ## まずは普通に Elixir で動かす
 
@@ -210,7 +218,7 @@ expects の式：decode(encode(x)) === x
 
 同様に、`requires` の式からは `«roundtrip:requires/1»` が作られます
 
-[補助関数を生成している実装はこちら](https://github.com/josevalim/lynx/blob/d74890ac7a446d57b762d0e4fcd3c848146b2ff6/lib/lynx/laws.ex#L249-L289)
+https://github.com/josevalim/lynx/blob/d74890ac7a446d57b762d0e4fcd3c848146b2ff6/lib/lynx/laws.ex#L249-L289
 
 ### proof の読み方
 
@@ -300,7 +308,7 @@ a✝ : Int
 
 この式の左辺は `a✝ - 1` なので、元の `a✝` と一致しません
 
-[Lean の証明状態の読み方はこちら](https://lean-lang.org/doc/reference/latest/Tactic-Proofs/Reading-Proof-States/)
+https://lean-lang.org/doc/reference/latest/Tactic-Proofs/Reading-Proof-States/
 
 ### Elixir の実行結果と区別する
 
@@ -404,43 +412,25 @@ Lean が検査する主張の範囲は、選択した例の `requires` で決ま
 
 本番の Rust 実装については、そのモデルとの比較テストも行っています
 
-[AWS による解説はこちら](https://aws.amazon.com/blogs/opensource/lean-into-verified-software-development/)
+https://aws.amazon.com/blogs/opensource/lean-into-verified-software-development/
 
 Lynx では、翻訳とランタイムモデルが適切であることを前提に、翻訳されたプログラムの性質を検査します
 
 使用中の版は実験的な段階で、対応するコードに制限もあるため、このノートブックでは整数の加減算という小さな例を扱っています
 
-## 次は処理量の上限へ
+## 次回予告
 
-同じディレクトリーには、`complexity_comparison.livemd` という計算量比較ノートブックも用意しています
+次回は reduction_bounds を使い、AtCoder や Advent of Code の解法ごとの処理量を Livebook で比較してみます
 
-AtCoder と Advent of Code の解法について、主要操作の回数、BEAM の reductions 数、実行時間をグラフで比較します
-
-さらに、対応する関数について reduction_bounds が求めた、モデル上の処理量の上限も表示します
-
-たとえばリストの走査なら、次のような式を扱います
-
-```text
-処理量 ≤ E + m × S
-
-m：リストの要素数の上限
-E：終了するときのコスト
-S：1 要素分を処理するコストの上限
-```
-
-ここでは「元に戻る」の代わりに、「処理量がこの式以下になる」という性質の証明を検査します
-
-この上限の単位は、操作にコストを割り当てたモデル上の単位です
-
-そのまま実際のミリ秒や BEAM の reductions 数の上限になるわけではありません
-
-また、現在の計算量比較ノートブックで Lean が確認しているのは、一部の関数についてのモデル上の上限などです
-
-AoC の二つの解法全体が常に同じ答えになることや、AtCoder の解法全体の計算量まで証明しているわけではありません
+モデル上の処理量の上限と、実測した reductions 数や実行時間を見比べる予定です
 
 ## まとめ
 
 Lynx と Lean を Livebook から動かし、実装、入力条件、確かめる性質を変えてみました
+
+Lean に触れるのは今回が初めてだったので、証明の考え方や診断の読み方を一つずつ噛み砕きながら理解するのに時間がかかりました
+
+それでも、Livebook でコードや入力条件を変え、実行結果と証明の検査結果を見比べることで、少しずつ理解できました
 
 特に、同じ実装でも「元に戻る」を求めるか「整数が返る」だけを求めるかで、証明の結果が変わるのが面白いところです
 
